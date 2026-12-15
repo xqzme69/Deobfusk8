@@ -8,3 +8,9 @@ dist/
 *.spec
 .vscode/
 .idea/
+
+# Neovim
+*.swp
+*.swo
+*.swn
+.*.un~

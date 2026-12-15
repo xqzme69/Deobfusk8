@@ -2,13 +2,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import shutil
 from pathlib import Path
 from typing import Any
 
 from .animator import print_scrambled
 from .exporters import write_comments, write_ghidra_script, write_ida_script
-from .key import MBASimplifier
-from .strings import analyze_binary, write_json, write_txt
+from .extract.key import MBASimplifier
+from .extract.strings import analyze_binary, write_json, write_txt
 
 
 def _print_summary(
@@ -102,14 +103,27 @@ def _print_summary(
             )
 
 
+def _write_vm_report(vm, path, cobra=None):
+    if cobra and "semantic_model" in vm:
+        from .cobra import simplify_expression
+        from .vm.words import EXPANSIONS
+
+        vm["semantic_model"]["stable_word_expressions"] = {
+            name: simplify_expression(expression, 32, cobra)
+            for name, expression in EXPANSIONS.items()
+        }
+    Path(path).write_text(json.dumps(vm, indent=2), encoding="utf-8")
+    print(f"[+] VM control-flow report: {path}")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Deobfusk8: static Obfusk8 extractor with strings, Resolve8, K8 and IDA/Ghidra output",
+        description="Recover strings, API names and native code from Obfusk8 x64 binaries",
         formatter_class=lambda prog: argparse.HelpFormatter(
             prog, max_help_position=52, width=120
         ),
     )
-    parser.add_argument("binary", nargs="?", help="Path to PE64 binary")
+    parser.add_argument("binary", nargs="?", help="PE64 binary")
     parser.add_argument("--json", dest="json_path", help="Write full report JSON")
     parser.add_argument("--txt", dest="txt_path", help="Write recovered strings only")
     parser.add_argument(
@@ -136,6 +150,29 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Include API hashes not found as DWORD constants",
     )
+    parser.add_argument(
+        "--k8-build-id",
+        type=lambda s: int(s, 0),
+        metavar="ID",
+        help="Resolve v1.6 API hashes with a known 32-bit K8_BUILD_ID",
+    )
+    parser.add_argument(
+        "--vm-cfg",
+        metavar="PATH",
+        help="Write VM and native wrapper control-flow graphs to JSON",
+    )
+    parser.add_argument(
+        "--cobra", metavar="PATH", help="Path to cobra-cli for MBA simplification"
+    )
+    parser.add_argument(
+        "--mba", metavar="EXPR", help="Simplify a fixed-width MBA expression"
+    )
+    parser.add_argument("--mba-bits", type=int, default=32, help="Bit width for --mba")
+    parser.add_argument(
+        "--ida-pe",
+        metavar="PATH",
+        help="Write an analysis PE with compact native wrapper bodies for IDA",
+    )
     parser.add_argument("--verbose", "-v", action="store_true")
     parser.add_argument("--no-pro-fallback", action="store_true")
     parser.add_argument("--no-symbolic", action="store_true")
@@ -144,17 +181,17 @@ def main(argv: list[str] | None = None) -> int:
         "--local-max-steps",
         type=int,
         default=80000,
-        help="Max local-interpreter steps per call-site; default favors quality over speed",
+        help="Local interpreter steps per call site (default: 80000)",
     )
     parser.add_argument(
         "--fast",
         action="store_true",
-        help="Use a conservative fast preset: fewer local steps and lower full-local threshold",
+        help="Reduce the local step limit and full-local threshold",
     )
     parser.add_argument(
         "--deep",
         action="store_true",
-        help="Use a deeper preset for harder wrappers: more local steps",
+        help="Allow more local steps for complex wrappers",
     )
     parser.add_argument("--slice-limit", type=int, default=0)
     parser.add_argument("--z3-self-test", action="store_true")
@@ -168,6 +205,17 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--fail-on-mismatch", action="store_true")
     args = parser.parse_args(argv)
+    cobra = args.cobra or shutil.which("cobra-cli")
+    if args.mba is not None:
+        from .cobra import simplify_expression
+
+        if not cobra:
+            parser.error("--mba requires cobra-cli on PATH or --cobra")
+        try:
+            print(simplify_expression(args.mba, args.mba_bits, cobra))
+        except (ValueError, OSError) as exc:
+            parser.error(str(exc))
+        return 0
     if args.z3_self_test:
         proof = MBASimplifier.prove_with_z3()
         print(json.dumps(proof, indent=2, ensure_ascii=False))
@@ -182,6 +230,67 @@ def main(argv: list[str] | None = None) -> int:
     if args.fast and args.deep:
         print("[-] --fast and --deep are mutually exclusive")
         return 1
+    full_report = any(
+        (
+            args.json_path,
+            args.txt_path,
+            args.ida_path,
+            args.ghidra_path,
+            args.comments_path,
+            args.write_expected,
+            args.compare_expected,
+        )
+    )
+    annotation_ranges = []
+    if args.ida_pe:
+        from .vm.ida_pe import write_ida_pe
+
+        dest = Path(args.ida_pe).resolve()
+        for other in (
+            args.vm_cfg,
+            args.json_path,
+            args.txt_path,
+            args.ida_path,
+            args.ghidra_path,
+            args.comments_path,
+            args.write_expected,
+            args.compare_expected,
+        ):
+            if other and (
+                dest == Path(other).resolve()
+                or dest.exists()
+                and Path(other).exists()
+                and dest.samefile(other)
+            ):
+                parser.error("--ida-pe needs its own output path")
+        try:
+            addresses, skipped = write_ida_pe(
+                args.binary,
+                args.ida_pe,
+                annotation_ranges=annotation_ranges if args.ida_path else None,
+            )
+        except (ValueError, OSError) as exc:
+            parser.error(str(exc))
+        for va, reason in skipped:
+            print(f"[-] Skipped {va:#x}: {reason}")
+        print(f"[+] IDA analysis PE: {args.ida_pe}")
+        for va in addresses:
+            print(f"    F5 at {va:#x}")
+        if not args.vm_cfg and not full_report:
+            return 0
+    if args.vm_cfg and not full_report:
+        from .pe import PEImage
+        from .vm import analyze_vm
+
+        image = PEImage(args.binary)
+        try:
+            vm = analyze_vm(image, include_cfg=True)
+            _write_vm_report(vm, args.vm_cfg, cobra)
+        except (ValueError, OSError) as exc:
+            parser.error(str(exc))
+        finally:
+            image.pe.close()
+        return 0
     full_local_threshold = args.full_local_threshold
     local_max_steps = args.local_max_steps
     if args.fast:
@@ -190,16 +299,23 @@ def main(argv: list[str] | None = None) -> int:
     elif args.deep:
         local_max_steps = max(local_max_steps, 120000)
     print(f"[*] Loaded: {args.binary}")
-    report = analyze_binary(
-        args.binary,
-        include_unreferenced_hashes=args.include_unreferenced_hashes,
-        slice_limit=args.slice_limit,
-        verbose=args.verbose,
-        no_pro_fallback=args.no_pro_fallback,
-        no_symbolic=args.no_symbolic,
-        full_local_threshold=full_local_threshold,
-        local_max_steps=local_max_steps,
-    )
+    try:
+        report = analyze_binary(
+            args.binary,
+            include_unreferenced_hashes=args.include_unreferenced_hashes,
+            slice_limit=args.slice_limit,
+            verbose=args.verbose,
+            k8_build_id=args.k8_build_id,
+            include_vm_cfg=bool(args.vm_cfg),
+            no_pro_fallback=args.no_pro_fallback,
+            no_symbolic=args.no_symbolic,
+            full_local_threshold=full_local_threshold,
+            local_max_steps=local_max_steps,
+        )
+        if args.vm_cfg:
+            _write_vm_report(report["obfusk8_vm"], args.vm_cfg, cobra)
+    except (ValueError, OSError) as exc:
+        parser.error(str(exc))
     report.setdefault("analysis_options", {})
     report["analysis_options"].update(
         {
@@ -222,7 +338,12 @@ def main(argv: list[str] | None = None) -> int:
         write_comments(report, args.comments_path, include_runtime=args.include_runtime)
         print(f"[+] Comment map written: {args.comments_path}")
     if args.ida_path:
-        write_ida_script(report, args.ida_path, include_runtime=args.include_runtime)
+        write_ida_script(
+            report,
+            args.ida_path,
+            include_runtime=args.include_runtime,
+            annotation_ranges=annotation_ranges,
+        )
         print(f"[+] IDA script written: {args.ida_path}")
     if args.ghidra_path:
         write_ghidra_script(

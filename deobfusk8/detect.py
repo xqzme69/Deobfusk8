@@ -1,10 +1,11 @@
 from __future__ import annotations
+
 import argparse
 import json
 import os
 import struct
 import sys
-from dataclasses import dataclass, field, asdict
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -602,13 +603,29 @@ def fingerprint(path: str) -> FingerprintResult:
         section_names: List[str] = []
         for s in pe.sections:
             section_names.append(s.Name.rstrip(b"\x00").decode(errors="replace"))
+        if __package__:
+            from .pe import expansion_functions
+        else:
+            from pe import expansion_functions
+        keyed = expansion_functions(pe)
         pe.close()
     except Exception:
         section_names = []
+        keyed = set()
     result.section_count = len(section_names)
     result.section_names = section_names
     result.decoy_sections = [n for n in section_names if n in _DECOY_SECTIONS]
     score = 0
+    if keyed:
+        result.findings.append(
+            _Finding(
+                name="AES8 v1.6 key expansion",
+                present=True,
+                score=70,
+                detail=", ".join(hex(va) for va in sorted(keyed)),
+            )
+        )
+        score += 70
     has_rsbox = _INV_SBOX_SIG in raw
     f1 = _Finding(
         name="AES rsbox (256-byte inverse S-box)",

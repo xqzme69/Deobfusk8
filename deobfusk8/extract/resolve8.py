@@ -1,9 +1,12 @@
 from __future__ import annotations
-from dataclasses import asdict, dataclass, field
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+
 import re
 import struct
+from dataclasses import asdict, dataclass, field
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+
 from .aes import SBOX
+from .hash import keyed_api_hash, mix32
 
 COMMON_DLLS = [
     "kernel32.dll",
@@ -306,13 +309,38 @@ class Resolve8HashResolver:
                 idx += 1
         return locs
 
-    def run(self, include_unreferenced: bool = False) -> Dict[str, Any]:
-        if self.an.build_hash is None:
-            self.an.detect_build_hash()
-        self.time_seed = self.parse_time_seed(self.an.build_hash_inputs)
-        if self.time_seed is None:
-            return {"ok": False, "reason": "build_time_not_found", "hits": []}
-        self.hash_iv = self.hash_iv_from_time_seed(self.time_seed)
+    def run(
+        self, include_unreferenced: bool = False, *, build_id: Optional[int] = None
+    ) -> Dict[str, Any]:
+        seeds = getattr(self.an, "keyed_build_hashes", set())
+        if build_id is not None:
+            if not 0 <= build_id <= 0xFFFFFFFF:
+                raise ValueError("K8_BUILD_ID must be an unsigned 32-bit integer")
+            supplied_seed = mix32(build_id ^ 0x9E3779B9 ^ 0xA5A5A5A5)
+            if seeds and supplied_seed not in seeds:
+                raise ValueError(
+                    "K8_BUILD_ID conflicts with the recovered AES8 build identity"
+                )
+            seeds = {supplied_seed}
+        if len(seeds) > 1:
+            return {
+                "ok": False,
+                "reason": "multiple_keyed_build_identities",
+                "hits": [],
+            }
+        if seeds:
+            self.hash_iv = mix32(next(iter(seeds)) ^ 0x6C8E9CF5)
+            hash_name = keyed_api_hash
+            profile = "k8_identity"
+        else:
+            if self.an.build_hash is None:
+                self.an.detect_build_hash()
+            self.time_seed = self.parse_time_seed(self.an.build_hash_inputs)
+            if self.time_seed is None:
+                return {"ok": False, "reason": "build_time_not_found", "hits": []}
+            self.hash_iv = self.hash_iv_from_time_seed(self.time_seed)
+            hash_name = self.runtime_hash_aes
+            profile = "legacy_time"
         names: List[Tuple[str, str]] = []
         for dll_name in COMMON_DLLS:
             names.append((dll_name, "dll"))
@@ -327,7 +355,7 @@ class Resolve8HashResolver:
             unique.setdefault(name, kind)
         hash_to_names: Dict[int, List[Tuple[str, str]]] = {}
         for name, kind in unique.items():
-            hv = self.runtime_hash_aes(name, self.hash_iv, wide=False)
+            hv = hash_name(name, self.hash_iv)
             hash_to_names.setdefault(hv, []).append((name, kind))
         loc_map: Dict[int, List[str]] = {}
         max_locs = 24
@@ -382,6 +410,8 @@ class Resolve8HashResolver:
         self.hits = hits
         return {
             "ok": True,
+            "profile": profile,
+            "build_id_override": hex(build_id) if build_id is not None else None,
             "time_seed": self.time_seed,
             "hash_iv": f"0x{self.hash_iv:08X}",
             "hits": [asdict(h) for h in hits],

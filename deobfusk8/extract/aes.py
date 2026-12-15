@@ -1,5 +1,6 @@
 from __future__ import annotations
-from typing import List
+
+from typing import List, Sequence
 
 SBOX = [
     99,
@@ -567,43 +568,59 @@ def _inv_mix_columns(s: List[int]) -> None:
         )
 
 
-def _key_expansion(key: bytes) -> List[int]:
+def _key_expansion(key: bytes, sbox: Sequence[int] = SBOX) -> List[int]:
     rcon = [0, 1, 2, 4, 8, 16, 32, 64, 128, 27, 54]
     ks = list(key)
     for i in range(16, 176, 4):
         t = ks[i - 4 : i]
         if i % 16 == 0:
-            t = [SBOX[t[1]], SBOX[t[2]], SBOX[t[3]], SBOX[t[0]]]
+            t = [sbox[t[1]], sbox[t[2]], sbox[t[3]], sbox[t[0]]]
             t[0] ^= rcon[i // 16]
         for j in range(4):
             ks.append(ks[i - 16 + j] ^ t[j])
     return ks
 
 
-def _decrypt_block(block: bytes, ks: List[int]) -> bytes:
+def _decrypt_block(
+    block: bytes, ks: List[int], inverse: Sequence[int] = INV_SBOX
+) -> bytes:
     s = list(block)
     for i in range(16):
         s[i] ^= ks[10 * 16 + i]
     for r in range(9, 0, -1):
         _inv_shift_rows(s)
         for i in range(16):
-            s[i] = INV_SBOX[s[i]]
+            s[i] = inverse[s[i]]
         for i in range(16):
             s[i] ^= ks[r * 16 + i]
         _inv_mix_columns(s)
     _inv_shift_rows(s)
     for i in range(16):
-        s[i] = INV_SBOX[s[i]]
+        s[i] = inverse[s[i]]
     for i in range(16):
         s[i] ^= ks[i]
     return bytes(s)
 
 
-def decrypt_aes_ecb(ct: bytes, key: bytes) -> bytes:
-    ks = _key_expansion(key)
+def decrypt_aes_ecb(ct: bytes, key: bytes, *, keyed: bool = False) -> bytes:
+    sbox, inverse = SBOX, INV_SBOX
+    if keyed:
+        if len(key) != 16 or len(ct) % 16:
+            raise ValueError("AES8 needs a 16-byte key and whole blocks")
+        xorv = key[0] ^ key[5] ^ 0x6B
+        addv = key[1] ^ key[6] ^ 0xC7
+        mul = (key[2] ^ key[7] ^ 0x9D) | 1
+        rot = (key[3] ^ key[4]) & 7
+        sbox, inverse = [0] * 256, [0] * 256
+        for x in range(256):
+            y = ((x ^ xorv) * mul + addv) & 255
+            y = ((y << rot) | (y >> (8 - rot))) & 255
+            sbox[x] = y
+            inverse[y] = x
+    ks = _key_expansion(key, sbox)
     out = b""
     for i in range(0, len(ct), 16):
-        out += _decrypt_block(ct[i : i + 16], ks)
+        out += _decrypt_block(ct[i : i + 16], ks, inverse)
     return out
 
 

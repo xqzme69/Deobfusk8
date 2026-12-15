@@ -1,5 +1,7 @@
 from __future__ import annotations
+
 from typing import Any, Dict, Iterable, List, Optional
+
 import pefile
 
 Addr = int
@@ -72,3 +74,24 @@ class PEImage:
             if s["name"] == ".text" or s["va"] == self.base + 4096:
                 return s
         return None
+
+
+def expansion_functions(pe: pefile.PE) -> set[int]:
+    """Both key constants must fall in one unwind range."""
+    if pe.FILE_HEADER.Machine != 0x8664:
+        return set()
+    if pe.__data__.find(b"\xe3\xc9\x17\x5a") < 0:
+        return set()
+    functions = set()
+    for entry in getattr(pe, "DIRECTORY_ENTRY_EXCEPTION", ()):
+        begin, end = entry.struct.BeginAddress, entry.struct.EndAddress
+        if not 0 < end - begin <= 2048:
+            continue
+        try:
+            data = pe.get_data(begin, end - begin)
+        except pefile.PEFormatError:
+            continue
+        if b"\xe3\xc9\x17\x5a" in data and b"\xb1\x79\x37\x9e" in data:
+            base = pe.OPTIONAL_HEADER.ImageBase
+            functions.add(base + begin)
+    return functions

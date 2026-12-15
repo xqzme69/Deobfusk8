@@ -1,8 +1,11 @@
 from __future__ import annotations
-from dataclasses import dataclass, field, asdict
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+
 import re
+from dataclasses import asdict, dataclass, field
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+
 from capstone import CS_OP_MEM
+
 from .aes import INV_SBOX
 from .resolve8 import COMMON_APIS
 from .result import UNKNOWN

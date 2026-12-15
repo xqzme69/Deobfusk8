@@ -1,49 +1,54 @@
 from __future__ import annotations
-from typing import Any, Dict, List, Optional, Sequence, Tuple
-import time
+
 import json
 import re
 import struct
+import time
 from dataclasses import asdict
-from .aes import INV_SBOX, decrypt_aes_ecb
-from capstone.x86 import X86_REG_RIP
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
 from capstone import CS_OP_IMM, CS_OP_MEM, CS_OP_REG
-from .pe import PEImage, Addr
-from .disasm import make_cs
+from capstone.x86 import X86_REG_RIP
+
+from ..disasm import make_cs
+from ..pe import Addr, PEImage
+from ..vm import analyze_vm
+from .aes import INV_SBOX, decrypt_aes_ecb
 from .hash import fnv1a_32, u32
-from .result import (
-    CallSiteResult,
-    UniversalResult,
-    Evidence,
-    StrategyTrace,
-    KeyTemplateResult,
-    KSCandidate,
-    UNKNOWN,
-)
 from .interpreter import (
-    LocalConcreteInterpreter,
-    CopyingLocalInterpreter,
     ConcreteState,
+    CopyingLocalInterpreter,
+    LocalConcreteInterpreter,
+)
+from .k8_syscall import (
+    InlineDecryptDiscovery,
+    K8SyscallAnalyzer,
+    RuntimeKeyBackwardSlicer,
 )
 from .key import (
     KeyMixerTemplate,
+    MBASimplifier,
     Obfusk8AES8TwoPassKeyMixer,
     Obfusk8CompilerFoldedInitTemplate,
-    MBASimplifier,
 )
-from .resolve8 import Resolve8HashResolver, COMMON_APIS
-from .k8_syscall import (
-    K8SyscallAnalyzer,
-    InlineDecryptDiscovery,
-    RuntimeKeyBackwardSlicer,
+from .keyed import recover_wrappers
+from .resolve8 import COMMON_APIS, Resolve8HashResolver
+from .result import (
+    UNKNOWN,
+    CallSiteResult,
+    Evidence,
+    KeyTemplateResult,
+    KSCandidate,
+    StrategyTrace,
+    UniversalResult,
 )
 
 ResolvedValue = int | Tuple[str, int]
 
 
 class Analyzer:
-    def __init__(self, path: str, verbose: bool = False):
-        self.pe = PEImage(path)
+    def __init__(self, path: str | PEImage, verbose: bool = False):
+        self.pe = path if isinstance(path, PEImage) else PEImage(path)
         self.cs = make_cs()
         self.verbose = verbose
         self._func_const_cache: Dict[Addr, Optional[int]] = {}
@@ -85,8 +90,10 @@ class Analyzer:
             "dil": "rdi",
             "di": "rdi",
             "edi": "rdi",
+            "bpl": "rbp",
             "bp": "rbp",
             "ebp": "rbp",
+            "spl": "rsp",
             "sp": "rsp",
             "esp": "rsp",
             "r8b": "r8",
@@ -907,7 +914,9 @@ def _init_reg_ids(an: Analyzer) -> None:
 
 
 class UniversalAnalyzer(Analyzer):
-    def __init__(self, path: str, verbose: bool = False, use_pro_fallback: bool = True):
+    def __init__(
+        self, path: str | PEImage, verbose: bool = False, use_pro_fallback: bool = True
+    ):
         super().__init__(path, verbose=verbose)
         _init_reg_ids(self)
         self.use_pro_fallback = use_pro_fallback
@@ -1341,7 +1350,9 @@ class UniversalAnalyzer(Analyzer):
 
 
 class FastUniversalAnalyzer(UniversalAnalyzer):
-    def __init__(self, path: str, verbose: bool = False, use_pro_fallback: bool = True):
+    def __init__(
+        self, path: str | PEImage, verbose: bool = False, use_pro_fallback: bool = True
+    ):
         super().__init__(path, verbose=verbose, use_pro_fallback=use_pro_fallback)
         self._fast_xrefs_cache: Optional[Dict[int, List[int]]] = None
         self._pdata_funcs: Optional[List[Tuple[int, int]]] = None
@@ -2275,13 +2286,6 @@ class Obfusk8Analyzer(SymbolicAnalyzer):
 
     @staticmethod
     def _looks_like_decode_artifact(text: str) -> bool:
-        """Reject short printable blobs produced by source-based false positives.
-
-        Obfusk8 wrappers occasionally expose printable-looking encrypted bytes
-        through the static-source shortcut. They are usually short, repetitive,
-        low-diversity strings such as ``N88NNN8`` or ``i@PPPP@iii``. Keep normal
-        short indicators such as file extensions, DLL names, paths and API names.
-        """
         if not text:
             return False
         if any(marker in text for marker in Obfusk8Analyzer._RUNTIME_MARKERS):
@@ -2314,7 +2318,6 @@ class Obfusk8Analyzer(SymbolicAnalyzer):
                 return True
             return False
         unique = len(set(text))
-        # Repetitive ASCII patterns with almost no semantic content.
         if len(text) >= 4 and unique <= 2:
             return True
         if len(text) >= 6 and unique <= 3:
@@ -2331,6 +2334,8 @@ class Obfusk8Analyzer(SymbolicAnalyzer):
         text = r.text or ""
         if any(marker in text for marker in self._RUNTIME_MARKERS):
             return "obfusk8_runtime_literal"
+        if r.source == "aes_decrypt:k8_kse":
+            return "user_literal"
         if self._looks_like_decode_artifact(text):
             return "obfusk8_decode_artifact"
         blob = json.dumps(
@@ -2421,27 +2426,50 @@ class Obfusk8Analyzer(SymbolicAnalyzer):
         )
 
     def analyze_strings(self) -> List[UniversalResult]:
-        results = self.analyze_universal()
-        for result in results:
-            self._apply_local_source_recovery(result)
-        return results
+        pairs = []
+        keyed, self.keyed_build_hashes, missed = recover_wrappers(self, block_pairs=pairs)
+        self.keyed_wrappers = {
+            "recovered": len(keyed),
+            "unresolved_expansion_calls": missed,
+            "block_pairs": pairs,
+        }
+        results = []
+        if not (keyed or missed) or self.find_rsbox() is not None:
+            keyed_calls = {r.call_addr for r in keyed}
+            results = [
+                r for r in self.analyze_universal() if r.call_addr not in keyed_calls
+            ]
+            for result in results:
+                self._apply_local_source_recovery(result)
+        if self.keyed_build_hashes:
+            self.build_hash = (
+                next(iter(self.keyed_build_hashes))
+                if len(self.keyed_build_hashes) == 1
+                else None
+            )
+            self.build_hash_inputs = ["k8_expand_key seed"]
+        return sorted(results + keyed, key=lambda r: int(r.call_addr, 16))
 
     def analyze_all(
-        self, include_unreferenced_hashes: bool = False, slice_limit: int = 0
+        self,
+        include_unreferenced_hashes: bool = False,
+        slice_limit: int = 0,
+        *,
+        k8_build_id: Optional[int] = None,
+        include_vm_cfg: bool = False,
     ) -> Dict[str, Any]:
         t0 = time.time()
         string_results = self.analyze_strings()
         recovered_strings = [r.text for r in string_results if r.text]
         api = Resolve8HashResolver(self, recovered_strings).run(
-            include_unreferenced=include_unreferenced_hashes
+            include_unreferenced=include_unreferenced_hashes, build_id=k8_build_id
         )
         syscall = K8SyscallAnalyzer(self, recovered_strings, api).run()
         inline = InlineDecryptDiscovery(self).run()
         if slice_limit and slice_limit > 0:
-            try:
-                _funcs, calls = self.find_decrypt_calls()
-            except Exception:
-                calls = []
+            calls = [
+                (int(r.call_addr, 16), int(r.decrypt_func, 16)) for r in string_results
+            ]
             slices = (
                 RuntimeKeyBackwardSlicer(self).run(calls, limit=slice_limit)
                 if calls
@@ -2461,6 +2489,7 @@ class Obfusk8Analyzer(SymbolicAnalyzer):
                 "complete": 0,
                 "total": 0,
             }
+        vm = analyze_vm(self.pe, include_cfg=include_vm_cfg, literals=string_results)
         return {
             "binary": self.pe.path,
             "image_base": hex(self.pe.base),
@@ -2469,6 +2498,8 @@ class Obfusk8Analyzer(SymbolicAnalyzer):
                 f"0x{self.build_hash:08X}" if self.build_hash is not None else None
             ),
             "build_hash_inputs": self.build_hash_inputs,
+            "keyed_wrappers": self.keyed_wrappers,
+            "obfusk8_vm": vm,
             "strings": {
                 "results": [self.result_to_dict(r) for r in string_results],
                 "recovered_user_strings": len(

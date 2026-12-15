@@ -13,6 +13,8 @@ def analyze_binary(
     *,
     include_unreferenced_hashes: bool = False,
     slice_limit: int = 0,
+    k8_build_id: int | None = None,
+    include_vm_cfg: bool = False,
     verbose: bool = False,
     no_pro_fallback: bool = False,
     no_symbolic: bool = False,
@@ -28,7 +30,10 @@ def analyze_binary(
         local_max_steps=local_max_steps,
     )
     report = analyzer.analyze_all(
-        include_unreferenced_hashes=include_unreferenced_hashes, slice_limit=slice_limit
+        include_unreferenced_hashes=include_unreferenced_hashes,
+        slice_limit=slice_limit,
+        k8_build_id=k8_build_id,
+        include_vm_cfg=include_vm_cfg,
     )
     report["_analyzer"] = analyzer
     return report

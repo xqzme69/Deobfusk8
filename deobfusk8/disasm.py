@@ -5,7 +5,7 @@ from typing import List, Optional, Tuple
 from capstone import CS_ARCH_X86, CS_MODE_64, CS_OP_MEM, Cs
 from capstone.x86 import X86_REG_RIP
 
-from .pe import PEImage, Addr
+from .pe import Addr, PEImage
 
 
 def make_cs() -> Cs:

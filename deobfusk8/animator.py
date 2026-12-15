@@ -1,6 +1,6 @@
+import random
 import sys
 import time
-import random
 
 SCRAMBLE_CHARS = "!@#$%^&*()_+~{}[]|:;/?,.<>1234567890abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
 
